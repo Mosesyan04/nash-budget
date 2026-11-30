@@ -185,9 +185,14 @@ async function remindPayments() {
   for (const r of hh.state.recurring ?? []) {
     const due = Math.min(r.day, daysIn(y, mo))
     if (due !== d) continue
+    const paidOn = hh.state.paid?.[r.id] // дата закрытого срока
+    if (paidOn && paidOn.slice(0, 7) >= `${y}-${String(mo).padStart(2, "0")}`) continue
     if (!once(`rec:${r.id}:${y}-${mo}`)) continue
+    const income = r.kind === "income"
     for (const m of notifyTargets(r.who)) {
-      await say(m.tg_id, `🔔 Завтра платёж: <b>${esc(r.title)}</b> — ${fmt(r.amount)} ₽`, { reply_markup: openButton("Открыть и оплатить") })
+      await say(m.tg_id, income
+        ? `💰 Завтра ожидается доход: <b>${esc(r.title)}</b> — ${fmt(r.amount)} ₽`
+        : `🔔 Завтра платёж: <b>${esc(r.title)}</b> — ${fmt(r.amount)} ₽`, { reply_markup: openButton(income ? "Открыть бюджет" : "Открыть и оплатить") })
     }
   }
 }
