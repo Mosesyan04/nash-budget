@@ -7,6 +7,7 @@ import path from "node:path"
 import { fileURLToPath } from "node:url"
 import { DatabaseSync } from "node:sqlite"
 import { applyPatch, emptyState, validPatch } from "./sync.mjs"
+import { parseNotification, guessCategory, toRub, BANKS } from "./ingest.mjs"
 
 const ROOT = path.dirname(fileURLToPath(import.meta.url))
 const BOT_TOKEN = process.env.BOT_TOKEN ?? ""
@@ -30,7 +31,9 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS members (tg_id INTEGER PRIMARY KEY, slot TEXT NOT NULL UNIQUE, first_name TEXT, notify INTEGER NOT NULL DEFAULT 1);
   CREATE TABLE IF NOT EXISTS sent (key TEXT PRIMARY KEY, at TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT);
+  CREATE TABLE IF NOT EXISTS ingest_log (id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL, slot TEXT NOT NULL, source TEXT, text TEXT, result TEXT, ok INTEGER NOT NULL);
 `)
+try { db.exec("ALTER TABLE members ADD COLUMN ingest_key TEXT") } catch { /* колонка уже есть */ }
 const q = {
   hh: db.prepare("SELECT state, version, invite FROM household WHERE id = 1"),
   hhInsert: db.prepare("INSERT INTO household (id, state, version, invite, created_at) VALUES (1, ?, 1, ?, ?)"),
@@ -43,6 +46,13 @@ const q = {
   sentHas: db.prepare("SELECT 1 FROM sent WHERE key = ?"),
   sentAdd: db.prepare("INSERT OR IGNORE INTO sent (key, at) VALUES (?, ?)"),
   kvGet: db.prepare("SELECT value FROM kv WHERE key = ?"),
+  memberByKey: db.prepare("SELECT tg_id, slot, first_name FROM members WHERE ingest_key = ?"),
+  memberSetKey: db.prepare("UPDATE members SET ingest_key = ? WHERE tg_id = ?"),
+  memberKey: db.prepare("SELECT ingest_key FROM members WHERE tg_id = ?"),
+  logAdd: db.prepare("INSERT INTO ingest_log (at, slot, source, text, result, ok) VALUES (?, ?, ?, ?, ?, ?)"),
+  logList: db.prepare("SELECT at, source, text, result, ok FROM ingest_log WHERE slot = ? ORDER BY id DESC LIMIT 30"),
+  logCount: db.prepare("SELECT COUNT(*) AS n FROM ingest_log WHERE slot = ? AND at > ?"),
+  logTrim: db.prepare("DELETE FROM ingest_log WHERE id NOT IN (SELECT id FROM ingest_log ORDER BY id DESC LIMIT 200)"),
   kvSet: db.prepare("INSERT INTO kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value"),
 }
 const household = () => {
@@ -283,6 +293,7 @@ function snapshot(member) {
 
 async function api(req, res, url) {
   if (url.pathname === "/api/health") return json(res, 200, { ok: true, bot: botInfo.username })
+  if (url.pathname.startsWith("/api/ingest/")) return ingestRoute(req, res, url)
   const auth = checkInitData((req.headers.authorization ?? "").replace(/^tma\s+/i, ""))
   if (!auth) return json(res, 401, { error: "Откройте приложение через Telegram" })
   const { user } = auth
@@ -334,12 +345,167 @@ async function api(req, res, url) {
     if (!bot) return json(res, 503, { error: "Бот недоступен, попробуйте позже" })
     return json(res, 200, { link: `https://t.me/${bot}?startapp=join_${hh.invite}` })
   }
+  if (url.pathname === "/api/ingest" && (req.method === "GET" || req.method === "POST")) {
+    let key = q.memberKey.get(user.id)?.ingest_key
+    if (!key || (req.method === "POST" && url.searchParams.get("rotate") === "1")) {
+      key = crypto.randomBytes(18).toString("base64url"); q.memberSetKey.run(key, user.id)
+    }
+    const log = q.logList.all(member.slot).map((r) => ({ at: r.at, source: r.source, text: r.text, result: r.result, ok: !!r.ok }))
+    return json(res, 200, { url: `${PUBLIC_URL}/api/ingest/${key}`, log })
+  }
   if (url.pathname === "/api/prefs" && req.method === "POST") {
     const body = await readBody(req)
     q.memberNotify.run(body.notify ? 1 : 0, user.id)
     return json(res, 200, { ok: true })
   }
   return json(res, 404, { error: "Не найдено" })
+}
+
+/* ---------- Автозапись из банковских уведомлений ---------- */
+
+let rates = (() => { try { return JSON.parse(q.kvGet.get("rates")?.value ?? "null") } catch { return null } })()
+async function getRates() {
+  if (rates && Date.now() - rates.at < 6 * 3600e3) return rates.v
+  try {
+    const r = await fetch("https://www.cbr-xml-daily.ru/daily_json.js", { signal: AbortSignal.timeout(8000) })
+    const j = await r.json()
+    const v = {}
+    for (const [code, x] of Object.entries(j.Valute ?? {})) v[code] = x.Value / x.Nominal
+    if (v.EUR) { rates = { at: Date.now(), v }; q.kvSet.run("rates", JSON.stringify(rates)) }
+  } catch (e) { console.error("курсы ЦБ", e.message) }
+  return rates?.v ?? null
+}
+
+const firstName = (s) => String(s ?? "").trim().split(/\s+/)[0].toLowerCase().replace(/ё/g, "е").replace(/\.$/, "")
+const otherSlot = (s) => (s === "artem" ? "karima" : "artem")
+const fmtMoney = (n) => new Intl.NumberFormat("ru-RU", { maximumFractionDigits: 2 }).format(n)
+
+function ingestLog(slot, source, text, result, ok) {
+  q.logAdd.run(Date.now(), slot, String(source ?? "").slice(0, 60), text ? String(text).slice(0, 400) : null, result, ok ? 1 : 0)
+  q.logTrim.run()
+}
+
+/** Текст уведомления → операция в общем бюджете. Возвращает строку для журнала. */
+async function ingest(member, text, source) {
+  const slot = member.slot
+  const p = parseNotification(text, source)
+  if (p.kind === "ignore") { ingestLog(slot, source, p.reason.startsWith("не ") ? text : null, `Пропущено: ${p.reason}`, false); return { ok: false, result: p.reason } }
+  let conv = toRub(p.amount, p.currency, null)
+  if (!conv) conv = toRub(p.amount, p.currency, await getRates())
+  if (!conv) { ingestLog(slot, source, text, `Не записано: нет курса ${p.currency}`, false); return { ok: false, result: "нет курса" } }
+
+  db.exec("BEGIN IMMEDIATE")
+  try {
+    const hh = household()
+    if (!hh) throw new Error("нет бюджета")
+    const st = hh.state
+    const accs = (st.accounts ?? []).filter((a) => !a.hidden && a.kind !== "savings")
+    const main = (owner) => accs.find((a) => a.owner === owner)?.id ?? null
+    const byBank = (owner, bankId) => {
+      const b = BANKS.find((x) => x.id === bankId)
+      return b ? accs.find((a) => a.owner === owner && b.acc.test(a.name))?.id ?? null : null
+    }
+    const myAcc = byBank(slot, p.bank?.id) ?? main(slot)
+    if (!myAcc) { db.exec("ROLLBACK"); ingestLog(slot, source, text, "Не записано: добавьте в приложении хотя бы один счёт", false); return { ok: false, result: "нет счёта" } }
+
+    const partner = otherSlot(slot)
+    const names = { [slot]: st.names?.[slot] ?? member.first_name, [partner]: st.names?.[partner] }
+    const party = p.party ? firstName(p.party) : null
+    const isSelf = party && party === firstName(names[slot])
+    const isPartner = party && names[partner] && party === firstName(names[partner])
+    const bankName = p.bank?.name ?? "Банк"
+    const now = Date.now()
+    const date = nowParts().date
+    const amount = conv.rub
+    const same = (a, b) => (p.currency === "RUB" ? Math.abs(a - b) < 0.005 : Math.abs(a - b) / b < 0.03)
+    const recent = (st.tx ?? []).filter((t) => t.auto && typeof t.at === "number" && now - t.at < 30 * 60e3)
+    const note = p.currency !== "RUB" ? `${fmtMoney(p.amount)} ${p.currency} по курсу ЦБ ${fmtMoney(conv.rate)} ₽` : undefined
+
+    // перевод между своими счетами или между нами двоими
+    let from = null, to = null
+    if (isSelf || isPartner) {
+      const owner = isSelf ? slot : partner
+      const other = (p.from && byBank(owner, p.from)) || (isPartner ? main(partner) : null)
+      if (other && other !== myAcc) [from, to] = p.kind === "income" ? [other, myAcc] : [myAcc, other]
+    }
+
+    let tx
+    if (from && to) {
+      tx = { type: "transfer", cat: "transfer", account: from, to, who: p.kind === "income" && isPartner ? partner : slot, shared: false,
+        title: isPartner ? (p.kind === "income" ? `Перевод от ${names[partner]}` : `Перевод: ${names[partner]}`) : "Перевод себе" }
+    } else {
+      const title = p.kind === "expense"
+        ? p.merchant || (p.party ? `Перевод: ${p.party}` : `${bankName}: списание`)
+        : p.hint === "salary" ? "Зарплата" : p.hint === "cashback" ? "Кешбэк" : p.hint === "refund" ? `Возврат${p.merchant ? `: ${p.merchant}` : ""}`
+        : p.party ? (isSelf ? "Перевод себе" : `Перевод от ${p.party}`) : p.merchant || `${bankName}: пополнение`
+      const g = guessCategory(title, p.kind, st.tx ?? [], (c) => c in BUILTIN_CATS || (st.customCats ?? []).some((x) => x.id === c))
+      tx = { type: p.kind, cat: g.cat, account: myAcc, who: slot, shared: p.kind === "expense" ? g.shared : false, title: g.title }
+    }
+    tx = { id: `n${now.toString(36)}${crypto.randomBytes(2).toString("hex")}`, date, amount, ...tx, ...(note ? { note } : {}), auto: true, at: now, ah: (isSelf || isPartner) ? "own" : p.hint ?? undefined }
+
+    // 1) то же самое уже пришло (SMS и пуш об одной покупке)
+    const dup = recent.find((t) => same(t.amount, amount) && now - t.at < 3 * 60e3 &&
+      ((t.type === tx.type && t.account === tx.account) ||
+       (t.type === "transfer" && (t.account === tx.account || t.to === tx.account))))
+    if (dup) { db.exec("ROLLBACK"); ingestLog(slot, source, text, `Повтор — уже записано: ${dup.title}`, true); return { ok: true, result: "повтор" } }
+    if (tx.type === "transfer") {
+      const half = recent.find((t) => same(t.amount, amount) && ((t.type === "expense" && t.account === tx.account) || (t.type === "income" && t.account === tx.to)))
+      if (half) st.tx = st.tx.filter((t) => t.id !== half.id) // вторая половина того же перевода
+    } else {
+      // 2) списание в одном банке + зачисление в другом на ту же сумму = перевод
+      const opposite = tx.type === "expense" ? "income" : "expense"
+      const pair = recent.find((t) => t.type === opposite && same(t.amount, amount) && t.account !== tx.account &&
+        now - t.at < 20 * 60e3 && (t.ah === "transfer" || t.ah === "own" || tx.ah === "transfer" || tx.ah === "own"))
+      if (pair) {
+        const [out, inc] = tx.type === "expense" ? [tx, pair] : [pair, tx]
+        const ownerOf = (id) => accs.find((a) => a.id === id)?.owner
+        const between = ownerOf(out.account) !== ownerOf(inc.account)
+        const merged = { ...pair, type: "transfer", cat: "transfer", account: out.account, to: inc.account, who: out.who, shared: false,
+          title: between ? `Перевод: ${names[ownerOf(inc.account)] ?? ""}`.trim() : "Перевод себе", ah: "own" }
+        st.tx = st.tx.map((t) => (t.id === pair.id ? merged : t))
+        q.hhUpdate.run(JSON.stringify(st)); db.exec("COMMIT")
+        ingestLog(slot, source, text, `Перевод между счетами: ${fmtMoney(amount)} ₽`, true)
+        return { ok: true, result: "перевод" }
+      }
+    }
+    st.tx = [tx, ...(st.tx ?? [])]
+    q.hhUpdate.run(JSON.stringify(st)); db.exec("COMMIT")
+    const sign = tx.type === "expense" ? "−" : tx.type === "income" ? "+" : ""
+    ingestLog(slot, source, null, `Записано: ${tx.title} ${sign}${fmtMoney(amount)} ₽ · ${accs.find((a) => a.id === tx.account)?.name ?? bankName}`, true)
+    if (tx.type === "expense") checkLimits(st).catch((e) => console.error("limits", e))
+    return { ok: true, result: tx.title }
+  } catch (e) { try { db.exec("ROLLBACK") } catch { /* уже закрыта */ } throw e }
+}
+
+const BUILTIN_CATS = new Set(["food", "cafe", "transport", "home", "telecom", "subs", "health", "clothes", "fun", "gifts", "travel", "market", "misc", "lessons", "salary", "otherin", "transfer", "settle"])
+
+async function readText(req, limit = 16384) {
+  let size = 0; const chunks = []
+  for await (const c of req) { size += c.length; if (size > limit) throw Object.assign(new Error("too big"), { code: 413 }); chunks.push(c) }
+  return Buffer.concat(chunks).toString("utf8")
+}
+/** Текст уведомления из JSON, формы или простого текста — как удобнее приложению на телефоне. */
+function notificationText(raw, type, url) {
+  const parts = []
+  if (/json/i.test(type ?? "") || /^\s*\{/.test(raw)) {
+    try { const j = JSON.parse(raw); for (const k of ["app", "source", "title", "text", "message", "body", "sms"]) if (j[k]) parts.push(String(j[k])) } catch { parts.push(raw) }
+  } else if (/form-urlencoded/i.test(type ?? "")) {
+    const f = new URLSearchParams(raw); for (const v of f.values()) parts.push(v)
+  } else parts.push(raw)
+  for (const k of ["text", "t"]) if (url.searchParams.get(k)) parts.push(url.searchParams.get(k))
+  return parts.join("\n").trim()
+}
+
+async function ingestRoute(req, res, url) {
+  const key = url.pathname.slice("/api/ingest/".length)
+  const member = key.length >= 20 ? q.memberByKey.get(key) : null
+  if (!member) return json(res, 404, { error: "Ссылка недействительна. Скопируйте новую в приложении." })
+  if (req.method === "GET") return json(res, 200, { ok: true, hint: "Ссылка работает. Отправляйте сюда POST с текстом уведомления." })
+  if (req.method !== "POST") return json(res, 405, { error: "Нужен POST" })
+  if (q.logCount.get(member.slot, Date.now() - 3600e3).n > 200) return json(res, 429, { error: "Слишком много уведомлений за час" })
+  const text = notificationText(await readText(req), req.headers["content-type"], url)
+  const source = url.searchParams.get("app") ?? ""
+  return json(res, 200, await ingest(member, text, source))
 }
 
 const MIME = { ".html": "text/html; charset=utf-8", ".js": "text/javascript", ".css": "text/css", ".svg": "image/svg+xml", ".png": "image/png", ".ico": "image/x-icon", ".json": "application/json" }
