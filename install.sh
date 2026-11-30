@@ -65,19 +65,24 @@ if [ ! -f "$ENV_FILE" ] || [ "$ASK_TOKEN" = 1 ]; then
     printf '\nВставьте токен бота от @BotFather (символы не отображаются) и нажмите Enter:\n> '
     read -rs TOKEN </dev/tty; echo
     TOKEN=$(printf '%s' "$TOKEN" | tr -d '[:space:]')
-    ME=$(curl -fsS "https://api.telegram.org/bot$TOKEN/getMe" 2>/dev/null || true)
-    BOT=$(printf '%s' "$ME" | grep -o '"username":"[^"]*"' | cut -d'"' -f4 || true)
-    [ -n "$BOT" ] && break
-    warn "Telegram не принял токен. Проверьте и вставьте ещё раз."
+    if printf '%s' "$TOKEN" | grep -Eq '^[0-9]{5,}:[A-Za-z0-9_-]{30,}$'; then echo "Токен принят (${#TOKEN} символов)."; break; fi
+    warn "Это не похоже на токен (пример: 123456789:AAH...). Скопируйте его из @BotFather ещё раз."
   done
-  echo "Бот: @$BOT"
-  IP=$(curl -4 -fsS https://api.ipify.org || curl -4 -fsS https://ifconfig.me || hostname -I | awk '{print $1}')
+  echo "Проверяю связь с Telegram (до 10 секунд)…"
+  ME=$(curl -m 10 -fsS "https://api.telegram.org/bot$TOKEN/getMe" 2>/dev/null || true)
+  BOT=$(printf '%s' "$ME" | grep -o '"username":"[^"]*"' | cut -d'"' -f4 || true)
+  if [ -n "$BOT" ]; then echo "Бот: @$BOT"; else
+    warn "Сервер не достучался до Telegram (в России это сейчас обычное дело). Приложение будет работать, бот — без сообщений."
+    printf 'Имя бота без @ (например budjetic_KaA_bot):\n> '; read -r BOT </dev/tty; BOT=${BOT#@}
+  fi
+  IP=$(curl -m 10 -4 -fsS https://api.ipify.org || curl -m 10 -4 -fsS https://ifconfig.me || hostname -I | awk '{print $1}')
   DOMAIN_DEFAULT="$(printf '%s' "$IP" | tr . -).sslip.io"
   printf 'Домен (Enter — %s):\n> ' "$DOMAIN_DEFAULT"; read -r DOMAIN </dev/tty || true
   DOMAIN=${DOMAIN:-$DOMAIN_DEFAULT}
   umask 077
   cat > "$ENV_FILE" <<EOF
 BOT_TOKEN=$TOKEN
+BOT_USERNAME=$BOT
 PUBLIC_URL=https://$DOMAIN
 PORT=$PORT
 DATA_DIR=$DATA_DIR
@@ -142,5 +147,6 @@ else
   warn "Сервер работает, но HTTPS-сертификат ещё не выдан. Обычно это 1–2 минуты."
   warn "Проверить: journalctl -u caddy -n 30 --no-pager"
 fi
-printf 'Откройте в Telegram: https://t.me/%s → «Запустить» → кнопка «Бюджет» слева внизу.\n' "$BOT"
+printf 'Адрес для BotFather: https://%s\n' "$DOMAIN"
+printf 'Открыть: https://t.me/%s?startapp\n' "$BOT"
 printf 'Обновить позже: та же команда установки. Логи: journalctl -u %s -f\n\n' "$SERVICE"

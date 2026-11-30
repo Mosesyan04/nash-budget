@@ -74,7 +74,7 @@ export function checkInitData(raw) {
 
 /* ---------- Telegram Bot API ---------- */
 
-let botInfo = { username: "" }
+let botInfo = { username: (process.env.BOT_USERNAME ?? "").replace(/^@/, "") }
 async function tg(method, body) {
   if (NO_BOT) return { ok: true, result: method === "getMe" ? { username: "test_bot" } : {} }
   const r = await fetch(`${API}/bot${BOT_TOKEN}/${method}`, {
@@ -150,7 +150,7 @@ async function pollUpdates() {
 }
 
 async function refreshBot() {
-  const me = await tg("getMe").catch(() => null)
+  const me = await tg("getMe").catch((e) => { console.error("Telegram API недоступен:", e.message); return null })
   if (me?.ok && me.result?.username) botInfo = me.result
   return botInfo.username
 }
@@ -327,7 +327,7 @@ async function api(req, res, url) {
     const hh = household()
     const bot = botInfo.username || (await refreshBot())
     if (!bot) return json(res, 503, { error: "Бот недоступен, попробуйте позже" })
-    return json(res, 200, { link: `https://t.me/${bot}?start=join_${hh.invite}` })
+    return json(res, 200, { link: `https://t.me/${bot}?startapp=join_${hh.invite}` })
   }
   if (url.pathname === "/api/prefs" && req.method === "POST") {
     const body = await readBody(req)
